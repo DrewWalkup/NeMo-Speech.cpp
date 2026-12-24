@@ -23,6 +23,7 @@
 #include "eartts/sampler.h"
 #include "llm/backbone.h"
 #include "llm/heads.h"
+#include "llm/sampling.h"
 #include "perception/perception.h"
 #include "runtime.h"
 
@@ -79,6 +80,8 @@ struct S2SPipelineConfig {
     // TTS generation guards.
     bool tts_force_silence_on_pad = true;
     float tts_pad_tail_ratio = 3.0f;
+
+    TextSamplingConfig text_sampling() const { return {temperature, top_p, repetition_penalty}; }
 };
 
 // One processed chunk's outputs (mirrors the Triton output tensors).
@@ -96,13 +99,17 @@ class S2SPipeline;
 class S2SStream {
    public:
     ~S2SStream();
+    const TextSamplingConfig& text_sampling() const { return text_sampler.config(); }
+    // The session owner may configure decoding only before submitting audio.
+    void set_text_sampling(TextSamplingConfig config);
 
    private:
     friend class S2SPipeline;
-    explicit S2SStream(int64_t id) : seq_id(id), rng(std::random_device{}()) {}
+    S2SStream(int64_t id, TextSamplingConfig config) : seq_id(id), text_sampler(config) {}
 
     int64_t seq_id;
-    std::mt19937_64 rng;
+    TextSampler text_sampler;
+    std::mt19937_64 ack_rng{std::random_device{}()};
     std::vector<float> audio_buffer;         // grows; only last window used
     std::vector<int64_t> text_tokens;        // [max_steps]
     std::vector<int64_t> function_tokens;    // [max_steps]
@@ -235,7 +242,6 @@ class S2SPipeline {
     void sync_audio_buffer_to_step(S2SStream& st);
     void parse_function_tokens(
         S2SStream& st, const std::vector<int32_t>& toks, std::string& out_function_text);
-    int sample_text_token(const float* logits, S2SStream& st) const;
     std::string sanitize_function_text(const std::string& raw) const;
     std::string format_tool_response(const std::string& raw) const;
     std::string select_tool_ack(S2SStream& st, const std::string& sanitized) const;

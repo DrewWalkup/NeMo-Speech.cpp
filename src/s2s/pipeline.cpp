@@ -308,8 +308,10 @@ class S2SPipeline::LLMStepBatcher {
                   for (int i = 1; i < FV; ++i)
                       if (fn_row[i] > fn_row[fn_token])
                           fn_token = i;
-                  const int sampled = owner_->sample_text_token(
-                      text_logits.data() + static_cast<size_t>(b) * V, st);
+                  const int sampled = st.text_sampler.sample(
+                      text_logits.data() + static_cast<size_t>(b) * V,
+                      owner_->llm_heads_->vocab_size(), st.text_tokens.data(), req.step,
+                      owner_->pad_id_, owner_->bos_id_, owner_->eos_id_);
                   st.text_tokens[req.step] =
                       st.fn_state == S2SStream::FnState::Idle ? sampled : owner_->pad_id_;
                   st.function_tokens[req.step] = fn_token;
@@ -521,6 +523,13 @@ class S2SPipeline::TTSStepBatcher {
     asr::MicroBatcher<int, Request, uint8_t> queue_;
 };
 
+void
+S2SStream::set_text_sampling(TextSamplingConfig config) {
+    if (!audio_buffer.empty() || decoder_global_step != 0)
+        throw std::invalid_argument("Cannot change sampling after audio starts");
+    text_sampler = TextSampler(config);
+}
+
 S2SStream::~S2SStream() {
     extract_cancelled = true;
     inject_cancelled = true;
@@ -548,6 +557,10 @@ S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg)
     cfg_.top_p = env_float("LLM_TOP_P", cfg_.top_p);
     cfg_.temperature = env_float("LLM_TEMPERATURE", cfg_.temperature);
     cfg_.repetition_penalty = env_float("LLM_REPETITION_PENALTY", cfg_.repetition_penalty);
+    if (!std::isfinite(cfg_.temperature) || cfg_.temperature < 0 || !std::isfinite(cfg_.top_p) ||
+        cfg_.top_p <= 0 || cfg_.top_p > 1 || !std::isfinite(cfg_.repetition_penalty) ||
+        cfg_.repetition_penalty <= 0)
+        throw std::invalid_argument("S2SPipeline: invalid default text sampling settings");
     cfg_.max_tool_tokens = env_int("MAX_TOOL_TOKENS", cfg_.max_tool_tokens);
     cfg_.rnnt_eos_silence_frames = env_int("RNNT_EOS_SILENCE_FRAMES", cfg_.rnnt_eos_silence_frames);
     cfg_.rnnt_fc_interrupt_frames =
@@ -598,6 +611,8 @@ S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg)
     perception_ = std::make_unique<S2SPerception>(bm, cfg.perception_gguf, batching_cfg_);
     llm_heads_ = std::make_unique<LLMHeads>(bm, cfg.llm_aux_gguf);
     llm_ = std::make_unique<LLMBackbone>(cfg.llm_gguf, cfg_.max_streams);
+    if (llm_heads_->vocab_size() > llm_->n_vocab())
+        throw std::runtime_error("S2SPipeline: auxiliary vocabulary exceeds LLM logits width");
     tts_ = std::make_unique<EarTTSBackbone>(cfg.tts_backbone_gguf, cfg_.max_streams);
     // Embedder and sampler share the side-network GGUF (~500 MB) via one loader.
     auto side_loader = std::make_shared<ggml_runtime::GGUFLoader>(cfg.tts_side_gguf);
@@ -728,7 +743,7 @@ S2SPipeline::create_stream(int64_t seq_id) {
 
     std::unique_ptr<S2SStream> st;
     try {
-        st = std::unique_ptr<S2SStream>(new S2SStream(seq_id));
+        st = std::unique_ptr<S2SStream>(new S2SStream(seq_id, cfg_.text_sampling()));
         st->text_tokens.assign(cfg_.max_steps, pad_id_);
         st->function_tokens.assign(cfg_.max_steps, pad_id_);
         st->tts_force_silence.assign(cfg_.max_steps, 0);
@@ -848,85 +863,6 @@ S2SPipeline::finish_stream(S2SStream& st) {
     }
     end_stream(st);
     return out;
-}
-
-// ---------------------------------------------------------------------------
-// Text sampling (infer/utils.py sample_text_token).
-// ---------------------------------------------------------------------------
-int
-S2SPipeline::sample_text_token(const float* logits, S2SStream& st) const {
-    const int V = llm_heads_->vocab_size();
-    int greedy = 0;
-    float best = logits[0];
-    for (int i = 1; i < V; i++)
-        if (logits[i] > best) {
-            best = logits[i];
-            greedy = i;
-        }
-
-    const bool fast = cfg_.top_p >= 1.0f && cfg_.repetition_penalty == 1.0f &&
-                      (cfg_.temperature == 0.0f || cfg_.temperature == 1.0f);
-    if (fast)
-        return greedy;
-    if (greedy == pad_id_ || greedy == bos_id_ || greedy == eos_id_)
-        return greedy;  // specials bypass sampling
-
-    std::vector<float> l(logits, logits + V);
-    if (cfg_.repetition_penalty != 1.0f && st.decoder_global_step > 0) {
-        std::vector<bool> seen(V, false);
-        for (int t = 0; t < st.decoder_global_step; t++) {
-            const int id = static_cast<int>(st.text_tokens[t]);
-            if (id == pad_id_ || id == bos_id_ || id == eos_id_)
-                continue;
-            if (id >= 0 && id < V)
-                seen[id] = true;
-        }
-        for (int i = 0; i < V; i++) {
-            if (!seen[i])
-                continue;
-            l[i] = l[i] > 0 ? l[i] / cfg_.repetition_penalty : l[i] * cfg_.repetition_penalty;
-        }
-    }
-    // Temperature zero remains deterministic while applying repetition
-    // penalty before the greedy argmax.
-    if (cfg_.temperature == 0.0f) {
-        int adjusted = 0;
-        for (int i = 1; i < V; ++i)
-            if (l[i] > l[adjusted])
-                adjusted = i;
-        return adjusted;
-    }
-    if (cfg_.temperature != 1.0f)
-        for (auto& v : l) v /= cfg_.temperature;
-    // top-p
-    std::vector<int> order(V);
-    for (int i = 0; i < V; i++) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](int a, int b) { return l[a] > l[b]; });
-    float mx = l[order[0]];
-    double denom = 0;
-    std::vector<double> p(V);
-    for (int i = 0; i < V; i++) {
-        p[i] = std::exp(static_cast<double>(l[order[i]]) - mx);
-        denom += p[i];
-    }
-    double cum = 0;
-    int keep = V;
-    for (int i = 0; i < V; i++) {
-        cum += p[i] / denom;
-        if (cum > cfg_.top_p) {
-            keep = i + 1;
-            break;
-        }  // shift-by-one: keep top-1+
-    }
-    double sub = 0;
-    for (int i = 0; i < keep; i++) sub += p[i];
-    double r = std::uniform_real_distribution<double>(0.0, sub)(st.rng);
-    for (int i = 0; i < keep; i++) {
-        r -= p[i];
-        if (r <= 0)
-            return order[i];
-    }
-    return order[0];
 }
 
 // ---------------------------------------------------------------------------
@@ -1349,7 +1285,7 @@ S2SPipeline::select_tool_ack(S2SStream& st, const std::string& sanitized) const 
         if (item.first != name || item.second.empty())
             continue;
         return item
-            .second[std::uniform_int_distribution<size_t>(0, item.second.size() - 1)(st.rng)];
+            .second[std::uniform_int_distribution<size_t>(0, item.second.size() - 1)(st.ack_rng)];
     }
     return "";
 }
