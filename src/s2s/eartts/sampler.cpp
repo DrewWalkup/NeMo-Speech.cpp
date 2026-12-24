@@ -98,13 +98,17 @@ EarTTSSampleModule::set_data(gr::Session* s) {
     const size_t row_bytes = ggml_row_size(rvq_type, L);
     const char* base = s->gguf_loader->get_tensor_file_data("sampler.rvq_embs", row_bytes * CB * Q);
     const ggml_type_traits* tt = ggml_get_type_traits(rvq_type);
-    if (!tt || !tt->to_float)
+    if (rvq_type != GGML_TYPE_F32 && (!tt || !tt->to_float))
         throw std::runtime_error("eartts: sampler.rvq_embs dtype lacks to_float");
     std::vector<float> norm2_host(static_cast<size_t>(CB) * Q);
     std::vector<float> row(static_cast<size_t>(L));
     for (int64_t q = 0; q < Q; q++) {
         for (int64_t v = 0; v < CB; v++) {
-            tt->to_float(base + (static_cast<size_t>(q) * CB + v) * row_bytes, row.data(), L);
+            const char* src = base + (static_cast<size_t>(q) * CB + v) * row_bytes;
+            if (rvq_type == GGML_TYPE_F32)
+                std::memcpy(row.data(), src, L * sizeof(float));
+            else
+                tt->to_float(src, row.data(), L);
             double acc = 0.0;
             for (int64_t l = 0; l < L; l++)
                 acc += static_cast<double>(row[l]) * static_cast<double>(row[l]);
