@@ -7,3 +7,9 @@ __pycache__/
 core.*
 client_logs/
 .venv/
+
+
+# System Files
+.DS_Store
+Desktop.ini
+Thumbs.db
