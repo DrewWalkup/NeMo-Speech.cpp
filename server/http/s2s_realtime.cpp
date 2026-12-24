@@ -21,6 +21,7 @@
 #include "http_server.h"
 #include "json.h"
 #include "s2s/voicechat.h"
+#include "s2s_sampling.h"
 
 namespace nemo_speech::http {
 namespace {
@@ -294,6 +295,7 @@ class RealtimeSession {
         audio["output"] = std::move(output);
         session["audio"] = std::move(audio);
         session["instructions"] = kDefaultInstructions;
+        session["capabilities"] = Value::Object{{"text_sampling", true}};
         event["session"] = std::move(session);
         return send(std::move(event));
     }
@@ -422,11 +424,21 @@ class RealtimeSession {
                     (void)validate_pcm_format(*format, kOutputRate, false);
             }
         }
-        Value requested_tools = parse_tools(session->find("tools"));
+        const Value* sampling = session->find("sampling");
+        auto requested_sampling =
+            stream_ ? stream_->text_sampling() : voicechat_->config().text_sampling();
+        if (sampling)
+            requested_sampling = resolve_sampling(*sampling, requested_sampling);
+
+        const bool keep_prompt =
+            sampling && !session->find("tools") && !session->find("instructions");
+        Value requested_tools = keep_prompt ? tools_ : parse_tools(session->find("tools"));
         const bool tools_present = has_configured_tools(requested_tools);
         std::string requested_instructions;
-        if (const Value* instructions = session->find("instructions");
-            instructions && instructions->is_string()) {
+        if (keep_prompt) {
+            requested_instructions = instructions_;
+        } else if (const Value* instructions = session->find("instructions");
+                   instructions && instructions->is_string()) {
             requested_instructions = instructions->string();
         } else {
             requested_instructions =
@@ -453,7 +465,9 @@ class RealtimeSession {
             ensure_stream();
         }
 
+        stream_->set_text_sampling(requested_sampling);
         Value effective = *session;
+        effective["sampling"] = sampling_json(stream_->text_sampling());
         Value audio(Value::Object{});
         Value input(Value::Object{});
         input["format"] = structured_pcm_format(input_rate_);

@@ -64,6 +64,53 @@ history can expose it. Header-capable clients should send
 scope-limited token from a trusted backend instead of receiving the configured
 server key.
 
+## Per-session text sampling
+
+This fork advertises `session.capabilities.text_sampling: true` in `session.created`.
+Check that flag before relying on this extension: other servers may echo unknown
+fields without applying them. Send overrides in `session.update` **before the
+first audio frame**. No model reload is needed.
+
+```json
+{
+  "type": "session.update",
+  "session": {
+    "sampling": {
+      "temperature": 0.55,
+      "top_p": 0.9,
+      "repetition_penalty": 1.05,
+      "seed": 42
+    }
+  }
+}
+```
+
+| Key | Allowed override | Default |
+|---|---|---|
+| `temperature` | 0 (greedy) or 0.001–5 | `LLM_TEMPERATURE` or 0 |
+| `top_p` | positive float32 ≤ 1 | `LLM_TOP_P` or 1 |
+| `repetition_penalty` | 0.01–10; 1 disables the penalty | `LLM_REPETITION_PENALTY` or 1 |
+| `seed` | integer 0–4294967295, including zero | randomly chosen per stream |
+
+Read `session.sampling` in `session.updated` for the four effective values,
+including the realized seed. Floating-point values are reported at runtime
+precision. Omitted sampling fields retain their previous values. Unknown keys,
+invalid values or updates after audio starts produce an `error` without
+applying the requested change. A sampling-only update preserves prompt and tools.
+
+The reference decoder still returns greedy results at temperature 1 when
+`top_p` and `repetition_penalty` are both 1. Penalties span the stream's text
+history, excluding PAD/BOS/EOS. A seed controls linguistic draws only: it does
+not seed tool acknowledgments, EAR-TTS or guarantee bitwise GPU reproducibility.
+Use a nonzero `S2S_TTS_SEED` at startup to fix the separate acoustic noise stream.
+
+To verify support on a running server, use a free stream and the existing
+conformance test (requires Python `websockets`):
+
+```bash
+python tests/integration/voicechat_realtime_conformance_test.py --server ws://127.0.0.1:8080 --audio test_files/asr/wav/test/jfk.wav --check-sampling
+```
+
 ## Runtime environment variables
 
 | Variable | Default | Description |

@@ -236,6 +236,7 @@ Audio may be sent as binary frames or as base64 in
 | `audio.input.format` | string or object | PCM16 at 24 kHz | client input encoding and rate |
 | `audio.output.format` | string or object | PCM16 at 24 kHz | output encoding; only 24 kHz PCM16 is supported |
 | `instructions` | string | server VoiceChat prompt | system instructions, including conversational policy |
+| `sampling` | object | server text decoding defaults | per-stream text settings; see [session sampling](s2s/configuration.md#per-session-text-sampling) |
 | `tools` | array or JSON string | `[]` | OpenAI-format tool definitions; `ack_messages` is supported |
 
 Response events include `response.created`,
