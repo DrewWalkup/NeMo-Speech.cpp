@@ -20,6 +20,15 @@ add_executable(test_subtitles
 target_link_libraries(test_subtitles PRIVATE nemo_speech_common)
 add_test(NAME subtitles COMMAND test_subtitles)
 
+# Exercise the VoiceChat reference sampler and session JSON without a GPU or model.
+add_executable(test_s2s_text_sampling
+    s2s/test_text_sampling.cpp
+    ${CMAKE_SOURCE_DIR}/src/s2s/llm/sampling.cpp)
+target_include_directories(test_s2s_text_sampling PRIVATE
+    ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/server/http)
+target_link_libraries(test_s2s_text_sampling PRIVATE nemo_speech_common)
+add_test(NAME s2s_text_sampling COMMAND test_s2s_text_sampling)
+
 add_executable(test_audio_ingest
     ${CMAKE_SOURCE_DIR}/tests/cpp/common/test_audio_ingest.cpp)
 target_link_libraries(test_audio_ingest PRIVATE nemo_speech_common)

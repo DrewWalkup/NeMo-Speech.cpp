@@ -33,6 +33,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tail-seconds", type=float, default=4.0)
     parser.add_argument("--no-realtime", action="store_true")
     parser.add_argument("--skip-alias-check", action="store_true")
+    parser.add_argument(
+        "--check-sampling",
+        action="store_true",
+        help="Verify per-session text sampling before replay",
+    )
     parser.add_argument("--timeout", type=float, default=120.0)
     return parser.parse_args()
 
@@ -94,6 +99,27 @@ async def check_alias(args: argparse.Namespace) -> None:
                 break
 
 
+async def check_sampling(socket, created: dict, timeout: float) -> None:
+    capabilities = created["session"].get("capabilities", {})
+    require(capabilities.get("text_sampling") is True, "server lacks per-session text sampling")
+
+    async def update(settings):
+        await socket.send(json.dumps({"type": "session.update", "session": {"sampling": settings}}))
+        return await receive_json(socket, timeout)
+
+    # Exact binary fractions avoid mistaking float32 rounding for a protocol error.
+    settings = {"temperature": 0.5, "top_p": 0.875, "repetition_penalty": 1.125, "seed": 0}
+    first = await update(settings)
+    require(first.get("session", {}).get("sampling") == settings, "settings not applied")
+    rejected = await update({"seed": 42, "top_p": 2})
+    require(rejected.get("type") == "error", "invalid sampling settings accepted")
+    partial = await update({"temperature": 0.625})
+    require(
+        partial.get("session", {}).get("sampling") == {**settings, "temperature": 0.625},
+        "partial update lost settings or invalid update leaked state",
+    )
+
+
 async def run_session(args: argparse.Namespace, rate: int, pcm: bytes, tools: list) -> dict:
     import websockets
 
@@ -123,6 +149,8 @@ async def run_session(args: argparse.Namespace, rate: int, pcm: bytes, tools: li
             "session.created advertised the wrong output rate",
         )
         events.append(created)
+        if args.check_sampling:
+            await check_sampling(socket, created, args.timeout)
 
         session = {
             "audio": {
@@ -148,6 +176,10 @@ async def run_session(args: argparse.Namespace, rate: int, pcm: bytes, tools: li
                         f"server error: {event.get('error', {}).get('message', event)}"
                     )
                 if event_type == "session.updated":
+                    if args.check_sampling:
+                        require(
+                            event["session"]["sampling"]["seed"] == 0, "seed lost before replay"
+                        )
                     require(
                         isinstance(event.get("session", {}).get("tools"), list),
                         "session.updated tools must be a JSON array",
