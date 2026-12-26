@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// Standalone CPU checks: no CUDA, model weights or running server required.
+// CPU checks linked against llama.cpp: no CUDA, model weights or running server required.
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -76,8 +76,76 @@ check_sampling() {
     check(differs, "seed ignored or sampling always greedy");
 }
 
+static void
+check_enhanced() {
+    const TextSamplingConfig defaults{0, 1, 1, 42};
+    auto cfg = resolve_sampling(
+        Value::parse(
+            R"({"mode":"enhanced","repeat_last_n":1,"repetition_penalty":2,"min_p":0.05})"),
+        defaults);
+    check(resolve_sampling(sampling_json(cfg), defaults).enhanced, "enhanced mode lost");
+    check(
+        !resolve_sampling(Value::parse(R"({"mode":"reference"})"), cfg).enhanced,
+        "reference mode not restored");
+    // The raw winner is 3. If PAD/BOS/EOS are left in the candidate pool,
+    // penalties will incorrectly turn it into a control token instead of 4.
+    const float logits[] = {0.99f, 0.95f, 0.94f, 1, 0.9f};
+    TextSampler sampler(cfg);
+    auto draw = [&]() { return sampler.sample(logits, 5, nullptr, 0, 0, 1, 2); };
+    check(draw() == 3 && draw() == 3, "draw advanced penalty history before acceptance");
+    sampler.accept(2, 0, 1, 2);  // RNN-T substituted EOS for the prediction
+    check(draw() == 3, "overwritten token was penalized");
+    sampler.accept(3, 0, 1, 2);
+    sampler.accept(0, 0, 1, 2);
+    sampler.accept(1, 0, 1, 2);
+    check(draw() == 4, "controls evicted history or entered the draw");
+    sampler.accept(4, 0, 1, 2);
+    check(draw() == 3, "rolling history did not evict the oldest word");
+    sampler.reset(cfg);
+    check(draw() == 3, "reset did not clear history");
+    cfg.temperature = 0.5f;
+    cfg.min_p = 1;
+    sampler.reset(cfg);
+    for (int i = 0; i < 16; ++i) check(draw() == 3, "min-p retained a lower probability word");
+    const float control[] = {0, 0, 2, 1, 1};
+    check(sampler.sample(control, 5, nullptr, 0, 0, 1, 2) == 2, "lost greedy EOS");
+}
+
+static void
+check_loop_guard() {
+    auto cfg =
+        resolve_sampling(Value::parse(R"({"mode":"enhanced","loop_guard":true})"), {0, 1, 1, 42});
+    check(sampling_json(cfg).at("loop_guard").boolean(), "loop guard not reported");
+    TextSampler sampler(cfg);
+    const float logits[] = {0, 1, 0, 0, 0, 0, 0, 0, 0};
+    sampler.sample(logits, 9, nullptr, 0, 0, 1, 2);
+    auto accept = [&](int token) { sampler.accept(token, 0, 1, 2); };
+    for (int turn = 0; turn < 2; ++turn) {
+        accept(1);
+        for (int i = 0; i < 12; ++i) accept(3 + i % 6);
+        check(!sampler.repeating(), "two copies or separate replies triggered the guard");
+        accept(2);
+    }
+    accept(1);
+    for (int i = 0; i < 18; ++i) {
+        check(!sampler.repeating(), "loop guard fired before the third copy");
+        accept(3 + i % 6);
+        accept(0);
+    }
+    check(sampler.repeating(), "missed a repeated phrase with PADs");
+    accept(2);
+    check(!sampler.repeating(), "EOS failed to clear the loop");
+    cfg.loop_guard = false;
+    sampler.reset(cfg);
+    sampler.sample(logits, 9, nullptr, 0, 0, 1, 2);
+    for (int i = 0; i < 128; ++i) accept(3);
+    check(!sampler.repeating(), "guard ran when disabled");
+}
+
 int
 main() {
+    check_loop_guard();
+    check_enhanced();
     check_updates();
     check_sampling();
     std::cout << "VoiceChat text sampling checks passed\n";
