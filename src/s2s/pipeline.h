@@ -91,6 +91,7 @@ struct S2SChunkResult {
     std::string asr_text;       // RNN-T transcript delta
     std::string function_text;  // sanitized tool-call JSON, emitted once
     std::vector<float> audio;   // 22050 Hz; empty when skipped
+    bool loop_stopped = false;  // the assistant final contains a detected loop
 };
 
 class S2SPipeline;

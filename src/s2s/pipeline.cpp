@@ -308,12 +308,16 @@ class S2SPipeline::LLMStepBatcher {
                   for (int i = 1; i < FV; ++i)
                       if (fn_row[i] > fn_row[fn_token])
                           fn_token = i;
-                  const int sampled = st.text_sampler.sample(
-                      text_logits.data() + static_cast<size_t>(b) * V,
-                      owner_->llm_heads_->vocab_size(), st.text_tokens.data(), req.step,
-                      owner_->pad_id_, owner_->bos_id_, owner_->eos_id_);
-                  st.text_tokens[req.step] =
-                      st.fn_state == S2SStream::FnState::Idle ? sampled : owner_->pad_id_;
+                  const bool speaking = st.fn_state == S2SStream::FnState::Idle;
+                  int sampled = owner_->pad_id_;
+                  // Preserve the reference RNG sequence. Enhanced streams skip
+                  // discarded draws during forced function-channel frames.
+                  if (speaking || !st.text_sampler.config().enhanced)
+                      sampled = st.text_sampler.sample(
+                          text_logits.data() + static_cast<size_t>(b) * V,
+                          owner_->llm_heads_->vocab_size(), st.text_tokens.data(), req.step,
+                          owner_->pad_id_, owner_->bos_id_, owner_->eos_id_, owner_->llm_->vocab());
+                  st.text_tokens[req.step] = speaking ? sampled : owner_->pad_id_;
                   st.function_tokens[req.step] = fn_token;
                   if (dbg_tok)
                       std::fprintf(
@@ -527,7 +531,7 @@ void
 S2SStream::set_text_sampling(TextSamplingConfig config) {
     if (!audio_buffer.empty() || decoder_global_step != 0)
         throw std::invalid_argument("Cannot change sampling after audio starts");
-    text_sampler = TextSampler(config);
+    text_sampler.reset(config);
 }
 
 S2SStream::~S2SStream() {
@@ -1655,7 +1659,24 @@ S2SPipeline::process_chunk(
             break;
         t0 = clk::now();
         rnnt_eou_step(st, asr_emb.data(), n_frames, step);
+        const bool looping = st.rnnt_agent_speaking && st.fn_state == S2SStream::FnState::Idle &&
+                             st.text_sampler.repeating();
         apply_rnnt_turn_taking(st);
+        // Let native interruptions win. Otherwise close the looping reply on
+        // the next frame, without consuming a new user turn or tool response.
+        if (looping && st.text_tokens[st.decoder_global_step] != bos_id_) {
+            out.loop_stopped = true;
+            if (st.text_tokens[st.decoder_global_step] != eos_id_) {
+                st.text_tokens[st.decoder_global_step] = eos_id_;
+                st.tts_force_silence[st.decoder_global_step] = 1;
+                st.rnnt_agent_speaking = false;
+                st.rnnt_agent_talking_frames = 0;
+                st.rnnt_turn_text_tokens = 0;
+            }
+        }
+        // Record exactly what TTS will see, not an overwritten prediction.
+        st.text_sampler.accept(
+            static_cast<int>(st.text_tokens[st.decoder_global_step]), pad_id_, bos_id_, eos_id_);
         rnnt_display_step(st, asr_emb.data(), n_frames, step);
         t_rnnt += ms_since(t0);
         t0 = clk::now();
