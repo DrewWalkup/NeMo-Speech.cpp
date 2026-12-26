@@ -295,7 +295,10 @@ class RealtimeSession {
         audio["output"] = std::move(output);
         session["audio"] = std::move(audio);
         session["instructions"] = kDefaultInstructions;
-        session["capabilities"] = Value::Object{{"text_sampling", true}};
+        session["capabilities"] = Value::Object{
+            {"text_sampling", true},
+            {"enhanced_text_sampling", true},
+            {"repetition_loop_guard", true}};
         event["session"] = std::move(session);
         return send(std::move(event));
     }
@@ -564,7 +567,7 @@ class RealtimeSession {
             output_buffer_.insert(output_buffer_.end(), converted.begin(), converted.end());
             emit_output_chunks();
         }
-        dispatch_agent_text(result.text);
+        dispatch_agent_text(result.text, result.loop_stopped);
         dispatch_asr_text(result.asr_text);
         dispatch_function_text(result.function_text);
     }
@@ -632,7 +635,7 @@ class RealtimeSession {
             output_buffer_.erase(output_buffer_.begin(), output_buffer_.begin() + offset);
     }
 
-    void dispatch_agent_text(std::string text) {
+    void dispatch_agent_text(std::string text, bool loop_stopped) {
         if (text.empty())
             return;
         ensure_response_created();
@@ -671,6 +674,8 @@ class RealtimeSession {
             done["type"] = "response.output_audio_transcript.done";
             add_response_coordinates(done);
             done["transcript"] = agent_transcript_;
+            if (loop_stopped)
+                done["finish_reason"] = "repetition_loop";
             send(std::move(done));
             if (config_.realtime_s2s_output_text_events) {
                 Value legacy(Value::Object{});

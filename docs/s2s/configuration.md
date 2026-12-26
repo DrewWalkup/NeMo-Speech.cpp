@@ -111,6 +111,28 @@ conformance test (requires Python `websockets`):
 python tests/integration/voicechat_realtime_conformance_test.py --server ws://127.0.0.1:8080 --audio test_files/asr/wav/test/jfk.wav --check-sampling
 ```
 
+### Enhanced linguistic decoder (experimental, not yet validated)
+
+Only request this path when `session.created.session.capabilities.enhanced_text_sampling` is true. The ordinary `text_sampling` flag alone only guarantees the original four fields. No override selects the enhanced decoder implicitly.
+
+```json
+{"type":"session.update","session":{"sampling":{"mode":"enhanced","temperature":0.5,"top_p":0.95,"repetition_penalty":1.05,"repeat_last_n":128,"top_k":0,"min_p":0.05,"dry_multiplier":0.8,"loop_guard":true}}}
+```
+
+| Enhanced-only field | Range | Default |
+|---|---|---|
+| `repeat_last_n` | integer 0–4096; 0 disables token penalties | 128 accepted words/subwords |
+| `top_k` | integer 0–4096; 0 disables | 0 |
+| `min_p` | 0–1; 0 disables | 0 |
+| `dry_multiplier` | 0–10; 0 disables sequence penalties | 0 |
+| `loop_guard` | boolean; requires `repetition_loop_guard` capability | false |
+
+`mode` persists across partial updates. `mode: "reference"` removes enhanced-only settings, retains the four shared values and restores the original response shape. The enhanced response includes `mode` and all enhanced fields. Send overrides before audio. The example is an experiment, not a measured optimum.
+
+Greedy PAD/BOS/EOS wins are preserved. Otherwise the enhanced chain selects only linguistic candidates. Rolling penalties use finalized tokens across replies; PAD consumes no history. Native BOS/EOS reset only DRY (base 1.75, allowed length 2, window 256). After penalties, zero temperature chooses greedily; positive temperature applies scaling, top-k, top-p and min-p before the per-stream seeded draw. Temperature 1 has no reference shortcut in this mode. Corrections occur before acceptance. This does not change function logits, RNN-T, the acoustic sampler or model weights.
+
+`loop_guard` is a last resort after sampling. It looks for an exact repeated suffix of 1–32 linguistic tokens, at least three consecutive copies and at least 18 tokens in total. It ignores PAD, resets at BOS/EOS, and retains at most 96 tokens per stream. On the following frame it lets native corrections run first, then ends an active looping reply with EOS and forced TTS silence if needed. The final `response.output_audio_transcript.done` carries `finish_reason: "repetition_loop"`. A client can exclude this transcript from future context. This does not mute previously emitted audio or reset the LLM cache. Disable it when literal repetition is wanted.
+
 ## Runtime environment variables
 
 | Variable | Default | Description |
